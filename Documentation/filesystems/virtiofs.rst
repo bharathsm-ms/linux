@@ -74,3 +74,45 @@ This is especially important if the virtqueue becomes full since it is then
 impossible to add high priority requests.  In order to address this difference,
 the virtio-fs device uses a "hiprio" virtqueue specifically for requests that
 have priority over normal requests.
+
+Experimental deferred POSIX locks
+---------------------------------
+
+With ``VIRTIO_FS_F_NOTIFICATION`` (feature bit 0), queue 0 is hiprio,
+queue 1 receives notifications, and request queues start at 2. This
+driver supports a negotiated ``notify_buf_size`` of 32 bytes. Without
+the feature, request queues start at 1 and locking is unchanged.
+
+For remote, traditional POSIX ``FUSE_SETLKW`` acquisitions the guest
+sets ``FUSE_LK_NOTIFY`` (``lk_flags`` bit 31). A normal initial reply
+is authoritative, including immediate success. Only ``-EINPROGRESS``
+for such a request commits the server to delivering one final event.
+The guest registers the original unique before publishing the request,
+and releases the request descriptors on the initial reply, so a queue
+full of blocked lock waiters cannot prevent an unlock.
+
+A final event is a native-endian ``fuse_out_header`` with length 32,
+error ``0x40000001`` and unique zero, followed by
+``struct fuse_notify_lock_complete``. The payload identifies the original
+request, with status zero for a grant or a negative errno for failure,
+and zero padding. Arrival before the initial reply is supported. A
+signal before or after a deferred acknowledgement sends one no-reply
+``FUSE_INTERRUPT`` on hiprio unless a final outcome is already available.
+The interrupt's used length is zero: only the lock notification decides
+whether grant or cancellation won. On disconnect, remaining waits abort.
+
+BSD flock does not opt in. Negotiated mounts mark OFD lock operations
+with bit 30 to distinguish their owner semantics, but never defer them.
+Neither private flag is used on generic FUSE mounts. This private
+extension targets a cooperating host backend; it does not migrate lock
+state. Like the `2021 proposal
+<https://lore.kernel.org/linux-fsdevel/20210930143850.1188628-1-vgoyal@redhat.com/>`_,
+it releases request descriptors early; unlike that proposal it uses a
+private completion code, explicit per-request opt-in, and cancellation.
+
+Loss of the vhost-user session is terminal: the cooperating VMM asserts
+``DEVICE_NEEDS_RESET`` and raises a configuration interrupt. The driver
+removes the device from mount lookup, aborts its FUSE connection and lock
+waiters, resets the transport before releasing outstanding buffers, and
+does not reuse the queues. Recovery requires device replacement and a new
+mount. No locks are reclaimed automatically.

@@ -16,6 +16,7 @@
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/highmem.h>
+#include <linux/hashtable.h>
 #include <linux/uio.h>
 #include "fuse_i.h"
 
@@ -33,10 +34,12 @@ static LIST_HEAD(virtio_fs_instances);
 
 enum {
 	VQ_HIPRIO,
+	VQ_NOTIFY,
 	VQ_REQUEST
 };
 
 #define VQ_NAME_LEN	24
+#define VIRTIO_FS_NOTIFY_BUFS	16
 
 /* Per-virtqueue state */
 struct virtio_fs_vq {
@@ -56,11 +59,21 @@ struct virtio_fs_vq {
 /* A virtio-fs device instance */
 struct virtio_fs {
 	struct kref refcount;
+	struct virtio_device *vdev;
+	struct work_struct failure_work;
+	struct mutex drain_mutex;
+	struct fuse_conn *fc; /* active mount, protected by virtio_fs_mutex */
 	struct list_head list;    /* on virtio_fs_instances */
 	char *tag;
 	struct virtio_fs_vq *vqs;
 	unsigned int nvqs;               /* number of virtqueues */
 	unsigned int num_request_queues; /* number of request queues */
+	unsigned int first_request;
+	unsigned int request_vring_size;
+	/* Protected by the notification queue lock. */
+	DECLARE_HASHTABLE(lock_waiters, 7);
+	struct fuse_iqueue *lock_fiq;
+	u64 last_unique;
 	struct dax_device *dax_dev;
 
 	/* DAX memory window where file contents are mapped */
@@ -69,16 +82,32 @@ struct virtio_fs {
 	size_t window_len;
 };
 
-struct virtio_fs_forget_req {
+struct virtio_fs_hiprio_req {
 	struct fuse_in_header ih;
-	struct fuse_forget_in arg;
+	union {
+		struct fuse_forget_in forget;
+		struct fuse_interrupt_in interrupt;
+	};
 };
 
-struct virtio_fs_forget {
-	/* This request can be temporarily queued on virt queue */
+struct virtio_fs_hiprio {
 	struct list_head list;
-	struct virtio_fs_forget_req req;
+	struct virtio_fs_hiprio_req req;
 };
+
+struct virtio_fs_notification {
+	struct fuse_out_header h;
+	struct fuse_notify_lock_complete lock;
+};
+
+struct virtio_fs_notify_buf {
+	union {
+		struct list_head list; /* only when not mapped for DMA */
+		struct virtio_fs_notification msg;
+	};
+};
+
+static_assert(sizeof(struct virtio_fs_notification) == 32);
 
 struct virtio_fs_req_work {
 	struct fuse_req *req;
@@ -88,6 +117,39 @@ struct virtio_fs_req_work {
 
 static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
 				 struct fuse_req *req, bool in_flight);
+
+static bool has_notify(struct virtio_fs *fs)
+{
+	return fs->first_request == VQ_NOTIFY + 1;
+}
+
+/* Caller holds the notification queue lock. */
+static void virtio_fs_abort_waiters(struct virtio_fs *fs)
+{
+	struct fuse_lock_args *la;
+	struct hlist_node *next;
+	unsigned int bkt;
+
+	fs->lock_fiq = NULL;
+	hash_for_each_safe(fs->lock_waiters, bkt, next, la, entry) {
+		hash_del(&la->entry);
+		la->status = -ECONNABORTED;
+		complete_all(&la->done);
+	}
+}
+
+static void virtio_fs_stop_locks(struct virtio_fs *fs, struct fuse_iqueue *fiq)
+{
+	struct virtio_fs_vq *notify;
+
+	if (!has_notify(fs))
+		return;
+	notify = &fs->vqs[VQ_NOTIFY];
+	spin_lock(&notify->lock);
+	if (!fiq || fs->lock_fiq == fiq)
+		virtio_fs_abort_waiters(fs);
+	spin_unlock(&notify->lock);
+}
 
 static const struct constant_table dax_param_enums[] = {
 	{"always",	FUSE_DAX_ALWAYS },
@@ -191,7 +253,7 @@ static void virtio_fs_drain_queue(struct virtio_fs_vq *fsvq)
 	/* Wait for in flight requests to finish.*/
 	spin_lock(&fsvq->lock);
 	if (fsvq->in_flight) {
-		/* We are holding virtio_fs_mutex. There should not be any
+		/* We are holding drain_mutex. There should not be any
 		 * waiters waiting for completion.
 		 */
 		reinit_completion(&fsvq->in_flight_zero);
@@ -211,6 +273,8 @@ static void virtio_fs_drain_all_queues_locked(struct virtio_fs *fs)
 	int i;
 
 	for (i = 0; i < fs->nvqs; i++) {
+		if (has_notify(fs) && i == VQ_NOTIFY)
+			continue;
 		fsvq = &fs->vqs[i];
 		virtio_fs_drain_queue(fsvq);
 	}
@@ -224,9 +288,9 @@ static void virtio_fs_drain_all_queues(struct virtio_fs *fs)
 	 * and that means there should not be any other thread
 	 * doing reinit or waiting for completion already.
 	 */
-	mutex_lock(&virtio_fs_mutex);
+	mutex_lock(&fs->drain_mutex);
 	virtio_fs_drain_all_queues_locked(fs);
-	mutex_unlock(&virtio_fs_mutex);
+	mutex_unlock(&fs->drain_mutex);
 }
 
 static void virtio_fs_start_all_queues(struct virtio_fs *fs)
@@ -235,6 +299,8 @@ static void virtio_fs_start_all_queues(struct virtio_fs *fs)
 	int i;
 
 	for (i = 0; i < fs->nvqs; i++) {
+		if (has_notify(fs) && i == VQ_NOTIFY)
+			continue;
 		fsvq = &fs->vqs[i];
 		spin_lock(&fsvq->lock);
 		fsvq->connected = true;
@@ -343,7 +409,7 @@ static void virtio_fs_hiprio_done_work(struct work_struct *work)
 						 done_work);
 	struct virtqueue *vq = fsvq->vq;
 
-	/* Free completed FUSE_FORGET requests */
+	/* FORGET and INTERRUPT have no writable descriptors. */
 	spin_lock(&fsvq->lock);
 	do {
 		unsigned int len;
@@ -357,6 +423,99 @@ static void virtio_fs_hiprio_done_work(struct work_struct *work)
 		}
 	} while (!virtqueue_enable_cb(vq) && likely(!virtqueue_is_broken(vq)));
 	spin_unlock(&fsvq->lock);
+}
+
+static int virtio_fs_post_notify(struct virtio_fs_vq *fsvq)
+{
+	struct virtio_fs_notify_buf *buf, *next;
+	struct scatterlist sg;
+	int err = 0;
+
+	list_for_each_entry_safe(buf, next, &fsvq->queued_reqs, list) {
+		list_del(&buf->list);
+		sg_init_one(&sg, &buf->msg, sizeof(buf->msg));
+		err = virtqueue_add_inbuf(fsvq->vq, &sg, 1, buf, GFP_ATOMIC);
+		if (err) {
+			list_add(&buf->list, &fsvq->queued_reqs);
+			break;
+		}
+	}
+	if (!virtqueue_kick(fsvq->vq))
+		return -EIO;
+	return err;
+}
+
+static void virtio_fs_refill_notify(struct virtio_fs_vq *fsvq)
+{
+	int err = virtio_fs_post_notify(fsvq);
+
+	if (err == -ENOMEM || err == -ENOSPC) {
+		schedule_delayed_work(&fsvq->dispatch_work, msecs_to_jiffies(10));
+	} else if (err) {
+		fsvq->connected = false;
+		virtio_fs_abort_waiters(fsvq->vq->vdev->priv);
+	}
+}
+
+static void virtio_fs_refill_notify_work(struct work_struct *work)
+{
+	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+						 dispatch_work.work);
+
+	spin_lock(&fsvq->lock);
+	if (fsvq->connected)
+		virtio_fs_refill_notify(fsvq);
+	spin_unlock(&fsvq->lock);
+}
+
+static void virtio_fs_lock_notification(struct virtio_fs *fs,
+					struct virtio_fs_notification *n,
+					unsigned int len)
+{
+	struct fuse_lock_args *la;
+
+	if (len != sizeof(*n) || n->h.len != sizeof(*n) || n->h.unique ||
+	    n->h.error != FUSE_NOTIFY_LOCK_COMPLETE || n->lock.padding ||
+	    n->lock.status > 0 || n->lock.status < -MAX_ERRNO)
+		return;
+
+	hash_for_each_possible(fs->lock_waiters, la, entry, n->lock.unique) {
+		if (la->unique == n->lock.unique) {
+			hash_del(&la->entry);
+			la->status = n->lock.status == -EINPROGRESS ?
+				-EPROTO : n->lock.status;
+			complete_all(&la->done);
+			break;
+		}
+	}
+}
+
+static void virtio_fs_notify_done_work(struct work_struct *work)
+{
+	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+						 done_work);
+	struct virtqueue *vq = fsvq->vq;
+	struct virtio_fs *fs = vq->vdev->priv;
+	struct virtio_fs_notify_buf *buf;
+	unsigned int len;
+	bool again;
+
+	do {
+		spin_lock(&fsvq->lock);
+		if (!fsvq->connected) {
+			spin_unlock(&fsvq->lock);
+			return;
+		}
+		virtqueue_disable_cb(vq);
+		while ((buf = virtqueue_get_buf(vq, &len))) {
+			virtio_fs_lock_notification(fs, &buf->msg, len);
+			list_add_tail(&buf->list, &fsvq->queued_reqs);
+		}
+		virtio_fs_refill_notify(fsvq);
+		again = !virtqueue_enable_cb(vq) && !virtqueue_is_broken(vq);
+		spin_unlock(&fsvq->lock);
+		cond_resched();
+	} while (again);
 }
 
 static void virtio_fs_request_dispatch_work(struct work_struct *work)
@@ -418,34 +577,36 @@ static void virtio_fs_request_dispatch_work(struct work_struct *work)
  * Returns 1 if queue is full and sender should wait a bit before sending
  * next request, 0 otherwise.
  */
-static int send_forget_request(struct virtio_fs_vq *fsvq,
-			       struct virtio_fs_forget *forget,
-			       bool in_flight)
+static int send_hiprio_request(struct virtio_fs_vq *fsvq,
+			       struct virtio_fs_hiprio *hiprio, bool in_flight)
 {
 	struct scatterlist sg;
 	struct virtqueue *vq;
 	int ret = 0;
-	bool notify;
-	struct virtio_fs_forget_req *req = &forget->req;
+	struct virtio_fs_hiprio_req *req = &hiprio->req;
 
 	spin_lock(&fsvq->lock);
 	if (!fsvq->connected) {
 		if (in_flight)
 			dec_in_flight_req(fsvq);
-		kfree(forget);
+		kfree(hiprio);
 		goto out;
 	}
 
-	sg_init_one(&sg, req, sizeof(*req));
+	sg_init_one(&sg, req, req->ih.len);
 	vq = fsvq->vq;
 	dev_dbg(&vq->vdev->dev, "%s\n", __func__);
 
-	ret = virtqueue_add_outbuf(vq, &sg, 1, forget, GFP_ATOMIC);
+	if (!in_flight && !list_empty(&fsvq->queued_reqs))
+		ret = -ENOSPC;
+	else
+		ret = virtqueue_add_outbuf(vq, &sg, 1, hiprio, GFP_ATOMIC);
 	if (ret < 0) {
 		if (ret == -ENOMEM || ret == -ENOSPC) {
-			pr_debug("virtio-fs: Could not queue FORGET: err=%d. Will try later\n",
-				 ret);
-			list_add_tail(&forget->list, &fsvq->queued_reqs);
+			if (in_flight)
+				list_add(&hiprio->list, &fsvq->queued_reqs);
+			else
+				list_add_tail(&hiprio->list, &fsvq->queued_reqs);
 			schedule_delayed_work(&fsvq->dispatch_work,
 					      msecs_to_jiffies(1));
 			if (!in_flight)
@@ -453,9 +614,9 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
 			/* Queue is full */
 			ret = 1;
 		} else {
-			pr_debug("virtio-fs: Could not queue FORGET: err=%d. Dropping it.\n",
-				 ret);
-			kfree(forget);
+			if (req->ih.opcode == FUSE_INTERRUPT)
+				virtio_fs_stop_locks(vq->vdev->priv, NULL);
+			kfree(hiprio);
 			if (in_flight)
 				dec_in_flight_req(fsvq);
 		}
@@ -464,12 +625,8 @@ static int send_forget_request(struct virtio_fs_vq *fsvq,
 
 	if (!in_flight)
 		inc_in_flight_req(fsvq);
-	notify = virtqueue_kick_prepare(vq);
-	spin_unlock(&fsvq->lock);
-
-	if (notify)
-		virtqueue_notify(vq);
-	return ret;
+	if (!virtqueue_kick(vq))
+		virtio_fs_stop_locks(vq->vdev->priv, NULL);
 out:
 	spin_unlock(&fsvq->lock);
 	return ret;
@@ -477,22 +634,22 @@ out:
 
 static void virtio_fs_hiprio_dispatch_work(struct work_struct *work)
 {
-	struct virtio_fs_forget *forget;
+	struct virtio_fs_hiprio *hiprio;
 	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
 						 dispatch_work.work);
 	pr_debug("virtio-fs: worker %s called.\n", __func__);
 	while (1) {
 		spin_lock(&fsvq->lock);
-		forget = list_first_entry_or_null(&fsvq->queued_reqs,
-					struct virtio_fs_forget, list);
-		if (!forget) {
+		hiprio = list_first_entry_or_null(&fsvq->queued_reqs,
+						  struct virtio_fs_hiprio, list);
+		if (!hiprio) {
 			spin_unlock(&fsvq->lock);
 			return;
 		}
 
-		list_del(&forget->list);
+		list_del(&hiprio->list);
 		spin_unlock(&fsvq->lock);
-		if (send_forget_request(fsvq, forget, true))
+		if (send_hiprio_request(fsvq, hiprio, true) > 0)
 			return;
 	}
 }
@@ -568,7 +725,6 @@ static void copy_args_from_argbuf(struct fuse_args *args, struct fuse_req *req)
 static void virtio_fs_request_complete(struct fuse_req *req,
 				       struct virtio_fs_vq *fsvq)
 {
-	struct fuse_pqueue *fpq = &fsvq->fud->pq;
 	struct fuse_args *args;
 	struct fuse_args_pages *ap;
 	unsigned int len, i, thislen;
@@ -579,6 +735,13 @@ static void virtio_fs_request_complete(struct fuse_req *req,
 	 * (oh.uniq, oh.len)
 	 */
 	args = req->args;
+	if (test_bit(FR_ABORTED, &req->flags) ||
+	    !READ_ONCE(req->fm->fc->connected)) {
+		req->out.h.error = -ECONNABORTED;
+		kfree(req->argbuf);
+		req->argbuf = NULL;
+		goto end;
+	}
 	copy_args_from_argbuf(args, req);
 
 	if (args->out_pages && args->page_zeroing) {
@@ -597,9 +760,8 @@ static void virtio_fs_request_complete(struct fuse_req *req,
 		}
 	}
 
-	spin_lock(&fpq->lock);
+end:
 	clear_bit(FR_SENT, &req->flags);
-	spin_unlock(&fpq->lock);
 
 	fuse_request_end(req);
 	spin_lock(&fsvq->lock);
@@ -616,32 +778,13 @@ static void virtio_fs_complete_req_work(struct work_struct *work)
 	kfree(w);
 }
 
-static void virtio_fs_requests_done_work(struct work_struct *work)
+static void virtio_fs_end_vq_requests(struct virtio_fs_vq *fsvq,
+				     struct list_head *reqs)
 {
-	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
-						 done_work);
-	struct fuse_pqueue *fpq = &fsvq->fud->pq;
-	struct virtqueue *vq = fsvq->vq;
 	struct fuse_req *req;
 	struct fuse_req *next;
-	unsigned int len;
-	LIST_HEAD(reqs);
 
-	/* Collect completed requests off the virtqueue */
-	spin_lock(&fsvq->lock);
-	do {
-		virtqueue_disable_cb(vq);
-
-		while ((req = virtqueue_get_buf(vq, &len)) != NULL) {
-			spin_lock(&fpq->lock);
-			list_move_tail(&req->list, &reqs);
-			spin_unlock(&fpq->lock);
-		}
-	} while (!virtqueue_enable_cb(vq) && likely(!virtqueue_is_broken(vq)));
-	spin_unlock(&fsvq->lock);
-
-	/* End requests */
-	list_for_each_entry_safe(req, next, &reqs, list) {
+	list_for_each_entry_safe(req, next, reqs, list) {
 		list_del_init(&req->list);
 
 		/* blocking async request completes in a worker context */
@@ -657,6 +800,34 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
 			virtio_fs_request_complete(req, fsvq);
 		}
 	}
+}
+
+static void virtio_fs_requests_done_work(struct work_struct *work)
+{
+	struct virtio_fs_vq *fsvq = container_of(work, struct virtio_fs_vq,
+						 done_work);
+	struct virtqueue *vq = fsvq->vq;
+	struct fuse_req *req;
+	unsigned int len;
+	LIST_HEAD(reqs);
+
+	spin_lock(&fsvq->lock);
+	do {
+		virtqueue_disable_cb(vq);
+		while ((req = virtqueue_get_buf(vq, &len))) {
+			if (req->args->notify_lock) {
+				unsigned int expected = sizeof(req->out.h);
+
+				if (len != expected || req->out.h.len != len ||
+				    req->out.h.unique != req->in.h.unique ||
+				    req->out.h.error > 0)
+					req->out.h.error = -EPROTO;
+			}
+			list_add_tail(&req->list, &reqs);
+		}
+	} while (!virtqueue_enable_cb(vq) && likely(!virtqueue_is_broken(vq)));
+	spin_unlock(&fsvq->lock);
+	virtio_fs_end_vq_requests(fsvq, &reqs);
 }
 
 /* Virtqueue interrupt handler */
@@ -682,6 +853,9 @@ static void virtio_fs_init_vq(struct virtio_fs_vq *fsvq, char *name,
 		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
 		INIT_DELAYED_WORK(&fsvq->dispatch_work,
 				  virtio_fs_request_dispatch_work);
+	} else if (vq_type == VQ_NOTIFY) {
+		INIT_WORK(&fsvq->done_work, virtio_fs_notify_done_work);
+		INIT_DELAYED_WORK(&fsvq->dispatch_work, virtio_fs_refill_notify_work);
 	} else {
 		INIT_WORK(&fsvq->done_work, virtio_fs_hiprio_done_work);
 		INIT_DELAYED_WORK(&fsvq->dispatch_work,
@@ -704,7 +878,17 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
 	if (fs->num_request_queues == 0)
 		return -EINVAL;
 
-	fs->nvqs = VQ_REQUEST + fs->num_request_queues;
+	fs->first_request = 1;
+	if (virtio_has_feature(vdev, VIRTIO_FS_F_NOTIFICATION)) {
+		u32 size;
+
+		virtio_cread_le(vdev, struct virtio_fs_config, notify_buf_size, &size);
+		if (size != sizeof(struct virtio_fs_notification))
+			return -EINVAL;
+		fs->first_request++;
+	}
+	if (check_add_overflow(fs->first_request, fs->num_request_queues, &fs->nvqs))
+		return -EINVAL;
 	fs->vqs = kcalloc(fs->nvqs, sizeof(fs->vqs[VQ_HIPRIO]), GFP_KERNEL);
 	if (!fs->vqs)
 		return -ENOMEM;
@@ -723,11 +907,17 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
 	virtio_fs_init_vq(&fs->vqs[VQ_HIPRIO], "hiprio", VQ_HIPRIO);
 	names[VQ_HIPRIO] = fs->vqs[VQ_HIPRIO].name;
 
+	if (has_notify(fs)) {
+		callbacks[VQ_NOTIFY] = virtio_fs_vq_done;
+		virtio_fs_init_vq(&fs->vqs[VQ_NOTIFY], "notification", VQ_NOTIFY);
+		names[VQ_NOTIFY] = fs->vqs[VQ_NOTIFY].name;
+	}
+
 	/* Initialize the requests virtqueues */
-	for (i = VQ_REQUEST; i < fs->nvqs; i++) {
+	for (i = fs->first_request; i < fs->nvqs; i++) {
 		char vq_name[VQ_NAME_LEN];
 
-		snprintf(vq_name, VQ_NAME_LEN, "requests.%u", i - VQ_REQUEST);
+		snprintf(vq_name, VQ_NAME_LEN, "requests.%u", i - fs->first_request);
 		virtio_fs_init_vq(&fs->vqs[i], vq_name, VQ_REQUEST);
 		callbacks[i] = virtio_fs_vq_done;
 		names[i] = fs->vqs[i].name;
@@ -740,6 +930,7 @@ static int virtio_fs_setup_vqs(struct virtio_device *vdev,
 	for (i = 0; i < fs->nvqs; i++)
 		fs->vqs[i].vq = vqs[i];
 
+	fs->request_vring_size = virtqueue_get_vring_size(vqs[fs->first_request]);
 	virtio_fs_start_all_queues(fs);
 out:
 	kfree(names);
@@ -750,10 +941,74 @@ out:
 	return ret;
 }
 
-/* Free virtqueues (device must already be reset) */
+/* No new submissions. Stop callbacks and DMA before releasing any token. */
 static void virtio_fs_cleanup_vqs(struct virtio_device *vdev)
 {
+	struct virtio_fs *fs = vdev->priv;
+	unsigned int i;
+
+	if (has_notify(fs)) {
+		struct virtio_fs_vq *fsvq = &fs->vqs[VQ_NOTIFY];
+
+		spin_lock(&fsvq->lock);
+		fsvq->connected = false;
+		spin_unlock(&fsvq->lock);
+		cancel_delayed_work_sync(&fsvq->dispatch_work);
+	}
+
+	virtio_break_device(vdev);
+	virtio_synchronize_cbs(vdev);
+	for (i = 0; i < fs->nvqs; i++)
+		cancel_work_sync(&fs->vqs[i].done_work);
+	virtio_reset_device(vdev);
+
+	for (i = 0; i < fs->nvqs; i++) {
+		struct virtio_fs_vq *fsvq = &fs->vqs[i];
+		void *buf;
+		LIST_HEAD(reqs);
+
+		spin_lock(&fsvq->lock);
+		while ((buf = virtqueue_detach_unused_buf(fsvq->vq))) {
+			if (i >= fs->first_request) {
+				struct fuse_req *req = buf;
+
+				set_bit(FR_ABORTED, &req->flags);
+				list_add_tail(&req->list, &reqs);
+			} else if (i == VQ_HIPRIO) {
+				kfree(buf);
+				dec_in_flight_req(fsvq);
+			}
+			/* The notification pool is devres-owned. */
+		}
+		spin_unlock(&fsvq->lock);
+		virtio_fs_end_vq_requests(fsvq, &reqs);
+	}
+	virtio_fs_drain_all_queues(fs);
 	vdev->config->del_vqs(vdev);
+}
+
+static int virtio_fs_setup_notify(struct virtio_device *vdev, struct virtio_fs *fs)
+{
+	struct virtio_fs_vq *fsvq = &fs->vqs[VQ_NOTIFY];
+	struct virtio_fs_notify_buf *buf;
+	unsigned int nr = min_t(unsigned int, VIRTIO_FS_NOTIFY_BUFS,
+				virtqueue_get_vring_size(fsvq->vq));
+	unsigned int i;
+	int err;
+
+	if (!nr)
+		return -EINVAL;
+	for (i = 0; i < nr; i++) {
+		buf = devm_kmalloc(&vdev->dev, sizeof(*buf), GFP_KERNEL);
+		if (!buf)
+			return -ENOMEM;
+		list_add_tail(&buf->list, &fsvq->queued_reqs);
+	}
+	spin_lock(&fsvq->lock);
+	fsvq->connected = true;
+	err = virtio_fs_post_notify(fsvq);
+	spin_unlock(&fsvq->lock);
+	return err;
 }
 
 /* Map a window offset to a page frame number.  The window offset will have
@@ -867,6 +1122,8 @@ static int virtio_fs_setup_dax(struct virtio_device *vdev, struct virtio_fs *fs)
 					fs->dax_dev);
 }
 
+static void virtio_fs_failure_work(struct work_struct *work);
+
 static int virtio_fs_probe(struct virtio_device *vdev)
 {
 	struct virtio_fs *fs;
@@ -876,6 +1133,9 @@ static int virtio_fs_probe(struct virtio_device *vdev)
 	if (!fs)
 		return -ENOMEM;
 	kref_init(&fs->refcount);
+	mutex_init(&fs->drain_mutex);
+	fs->vdev = vdev;
+	INIT_WORK(&fs->failure_work, virtio_fs_failure_work);
 	vdev->priv = fs;
 
 	ret = virtio_fs_read_tag(vdev, fs);
@@ -897,6 +1157,12 @@ static int virtio_fs_probe(struct virtio_device *vdev)
 	 */
 	virtio_device_ready(vdev);
 
+	if (has_notify(fs)) {
+		ret = virtio_fs_setup_notify(vdev, fs);
+		if (ret)
+			goto out_vqs;
+	}
+
 	ret = virtio_fs_add_instance(fs);
 	if (ret < 0)
 		goto out_vqs;
@@ -904,7 +1170,6 @@ static int virtio_fs_probe(struct virtio_device *vdev)
 	return 0;
 
 out_vqs:
-	virtio_reset_device(vdev);
 	virtio_fs_cleanup_vqs(vdev);
 	kfree(fs->vqs);
 
@@ -920,6 +1185,8 @@ static void virtio_fs_stop_all_queues(struct virtio_fs *fs)
 	int i;
 
 	for (i = 0; i < fs->nvqs; i++) {
+		if (has_notify(fs) && i == VQ_NOTIFY)
+			continue;
 		fsvq = &fs->vqs[i];
 		spin_lock(&fsvq->lock);
 		fsvq->connected = false;
@@ -927,18 +1194,46 @@ static void virtio_fs_stop_all_queues(struct virtio_fs *fs)
 	}
 }
 
+/* Called once, with virtio_fs_mutex held. Do not reconnect the old mount. */
+static void virtio_fs_offline(struct virtio_device *vdev)
+{
+	struct virtio_fs *fs = vdev->priv;
+
+	if (list_empty(&fs->list))
+		return;
+	list_del_init(&fs->list);
+	virtio_fs_stop_all_queues(fs);
+	if (fs->fc)
+		fuse_abort_conn(fs->fc);
+	virtio_fs_stop_locks(fs, NULL);
+	virtio_fs_cleanup_vqs(vdev);
+}
+
+static void virtio_fs_failure_work(struct work_struct *work)
+{
+	struct virtio_fs *fs = container_of(work, struct virtio_fs, failure_work);
+
+	mutex_lock(&virtio_fs_mutex);
+	dev_err(&fs->vdev->dev, "backend session failed, aborting mount\n");
+	virtio_fs_offline(fs->vdev);
+	mutex_unlock(&virtio_fs_mutex);
+}
+
+static void virtio_fs_config_changed(struct virtio_device *vdev)
+{
+	struct virtio_fs *fs = vdev->priv;
+
+	if (vdev->config->get_status(vdev) & VIRTIO_CONFIG_S_NEEDS_RESET)
+		schedule_work(&fs->failure_work);
+}
+
 static void virtio_fs_remove(struct virtio_device *vdev)
 {
 	struct virtio_fs *fs = vdev->priv;
 
+	cancel_work_sync(&fs->failure_work);
 	mutex_lock(&virtio_fs_mutex);
-	/* This device is going away. No one should get new reference */
-	list_del_init(&fs->list);
-	virtio_fs_stop_all_queues(fs);
-	virtio_fs_drain_all_queues_locked(fs);
-	virtio_reset_device(vdev);
-	virtio_fs_cleanup_vqs(vdev);
-
+	virtio_fs_offline(vdev);
 	vdev->priv = NULL;
 	/* Put device reference on virtio_fs object */
 	virtio_fs_put(fs);
@@ -965,7 +1260,7 @@ static const struct virtio_device_id id_table[] = {
 	{},
 };
 
-static const unsigned int feature_table[] = {};
+static const unsigned int feature_table[] = { VIRTIO_FS_F_NOTIFICATION };
 
 static struct virtio_driver virtio_fs_driver = {
 	.driver.name		= KBUILD_MODNAME,
@@ -975,6 +1270,7 @@ static struct virtio_driver virtio_fs_driver = {
 	.feature_table_size	= ARRAY_SIZE(feature_table),
 	.probe			= virtio_fs_probe,
 	.remove			= virtio_fs_remove,
+	.config_changed		= virtio_fs_config_changed,
 #ifdef CONFIG_PM_SLEEP
 	.freeze			= virtio_fs_freeze,
 	.restore		= virtio_fs_restore,
@@ -985,8 +1281,8 @@ static void virtio_fs_wake_forget_and_unlock(struct fuse_iqueue *fiq)
 __releases(fiq->lock)
 {
 	struct fuse_forget_link *link;
-	struct virtio_fs_forget *forget;
-	struct virtio_fs_forget_req *req;
+	struct virtio_fs_hiprio *hiprio;
+	struct virtio_fs_hiprio_req *req;
 	struct virtio_fs *fs;
 	struct virtio_fs_vq *fsvq;
 	u64 unique;
@@ -999,34 +1295,82 @@ __releases(fiq->lock)
 	spin_unlock(&fiq->lock);
 
 	/* Allocate a buffer for the request */
-	forget = kmalloc(sizeof(*forget), GFP_NOFS | __GFP_NOFAIL);
-	req = &forget->req;
+	hiprio = kmalloc(sizeof(*hiprio), GFP_NOFS | __GFP_NOFAIL);
+	req = &hiprio->req;
 
 	req->ih = (struct fuse_in_header){
 		.opcode = FUSE_FORGET,
 		.nodeid = link->forget_one.nodeid,
 		.unique = unique,
-		.len = sizeof(*req),
+		.len = sizeof(req->ih) + sizeof(req->forget),
 	};
-	req->arg = (struct fuse_forget_in){
+	req->forget = (struct fuse_forget_in){
 		.nlookup = link->forget_one.nlookup,
 	};
 
-	send_forget_request(fsvq, forget, false);
+	send_hiprio_request(fsvq, hiprio, false);
 	kfree(link);
 }
 
 static void virtio_fs_wake_interrupt_and_unlock(struct fuse_iqueue *fiq)
 __releases(fiq->lock)
 {
-	/*
-	 * TODO interrupts.
-	 *
-	 * Normal fs operations on a local filesystems aren't interruptible.
-	 * Exceptions are blocking lock operations; for example fcntl(F_SETLKW)
-	 * with shared lock between host and guest.
-	 */
+	/* Only an acknowledged, opted-in SETLKW can be cancelled. */
 	spin_unlock(&fiq->lock);
+}
+
+static int virtio_fs_track_lock(struct fuse_iqueue *fiq, struct fuse_req *req)
+{
+	struct virtio_fs *fs = fiq->priv;
+	struct virtio_fs_vq *notify = &fs->vqs[VQ_NOTIFY];
+	struct fuse_lock_args *la = container_of(req->args, typeof(*la), args);
+	int ret = 0;
+
+	la->unique = req->in.h.unique;
+	spin_lock(&notify->lock);
+	if (fs->lock_fiq == fiq) {
+		fs->last_unique = la->unique;
+		hash_add(fs->lock_waiters, &la->entry, la->unique);
+	} else {
+		ret = -ENOTCONN;
+	}
+	spin_unlock(&notify->lock);
+	return ret;
+}
+
+static void virtio_fs_finish_lock(struct fuse_iqueue *fiq, struct fuse_req *req)
+{
+	struct virtio_fs *fs = fiq->priv;
+	struct virtio_fs_vq *notify = &fs->vqs[VQ_NOTIFY];
+	struct fuse_lock_args *la = container_of(req->args, typeof(*la), args);
+
+	if (req->out.h.error == -EINPROGRESS) {
+		if (!completion_done(&la->done) &&
+		    (test_bit(FR_INTERRUPTED, &req->flags) ||
+		     wait_for_completion_interruptible(&la->done))) {
+			struct virtio_fs_hiprio *hiprio;
+
+			/* The hiprio descriptor can outlive the lock waiter. */
+			hiprio = kzalloc(sizeof(*hiprio), GFP_NOFS | __GFP_NOFAIL);
+			hiprio->req.ih.opcode = FUSE_INTERRUPT;
+			hiprio->req.ih.unique = la->unique | 1;
+			hiprio->req.ih.len = sizeof(hiprio->req.ih) +
+					     sizeof(hiprio->req.interrupt);
+			hiprio->req.interrupt.unique = la->unique;
+			send_hiprio_request(&fs->vqs[VQ_HIPRIO], hiprio, false);
+		}
+		wait_for_completion(&la->done);
+		req->out.h.error = la->status;
+	}
+	/* A synchronous reply wins even if a notification arrived first. */
+	spin_lock(&notify->lock);
+	hash_del(&la->entry);
+	spin_unlock(&notify->lock);
+}
+
+static void virtio_fs_abort_locks(struct fuse_iqueue *fiq)
+{
+	virtio_fs_stop_locks(fiq->priv, fiq);
 }
 
 /* Count number of scatter-gather elements required */
@@ -1144,8 +1488,9 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
 	unsigned int total_sgs;
 	unsigned int i;
 	int ret;
-	bool notify;
-	struct fuse_pqueue *fpq;
+
+	if (!READ_ONCE(fsvq->connected) || !READ_ONCE(req->fm->fc->connected))
+		return -ENOTCONN;
 
 	/* Does the sglist fit on the stack? */
 	total_sgs = sg_count_fuse_req(req);
@@ -1200,23 +1545,18 @@ static int virtio_fs_enqueue_req(struct virtio_fs_vq *fsvq,
 		goto out;
 	}
 
-	/* Request successfully sent. */
-	fpq = &fsvq->fud->pq;
-	spin_lock(&fpq->lock);
-	list_add_tail(&req->list, fpq->processing);
-	spin_unlock(&fpq->lock);
+	/*
+	 * Do not link DMA-owned requests onto /dev/fuse's abort lists. The
+	 * descriptor owns the transport reference until completion or reset.
+	 */
 	set_bit(FR_SENT, &req->flags);
 	/* matches barrier in request_wait_answer() */
 	smp_mb__after_atomic();
 
 	if (!in_flight)
 		inc_in_flight_req(fsvq);
-	notify = virtqueue_kick_prepare(vq);
-
+	virtqueue_kick(vq);
 	spin_unlock(&fsvq->lock);
-
-	if (notify)
-		virtqueue_notify(vq);
 
 out:
 	if (ret < 0 && req->argbuf) {
@@ -1234,17 +1574,18 @@ out:
 static void virtio_fs_wake_pending_and_unlock(struct fuse_iqueue *fiq)
 __releases(fiq->lock)
 {
-	unsigned int queue_id = VQ_REQUEST; /* TODO multiqueue */
 	struct virtio_fs *fs;
 	struct fuse_req *req;
 	struct virtio_fs_vq *fsvq;
-	int ret;
+	int ret = 0;
 
 	WARN_ON(list_empty(&fiq->pending));
 	req = list_last_entry(&fiq->pending, struct fuse_req, list);
 	clear_bit(FR_PENDING, &req->flags);
 	list_del_init(&req->list);
 	WARN_ON(!list_empty(&fiq->pending));
+	if (req->args->notify_lock)
+		ret = virtio_fs_track_lock(fiq, req);
 	spin_unlock(&fiq->lock);
 
 	fs = fiq->priv;
@@ -1254,8 +1595,9 @@ __releases(fiq->lock)
 		 req->in.h.nodeid, req->in.h.len,
 		 fuse_len_args(req->args->out_numargs, req->args->out_args));
 
-	fsvq = &fs->vqs[queue_id];
-	ret = virtio_fs_enqueue_req(fsvq, req, false);
+	fsvq = &fs->vqs[fs->first_request]; /* TODO multiqueue */
+	if (!ret)
+		ret = virtio_fs_enqueue_req(fsvq, req, false);
 	if (ret < 0) {
 		if (ret == -ENOMEM || ret == -ENOSPC) {
 			/*
@@ -1287,6 +1629,8 @@ static const struct fuse_iqueue_ops virtio_fs_fiq_ops = {
 	.wake_interrupt_and_unlock	= virtio_fs_wake_interrupt_and_unlock,
 	.wake_pending_and_unlock	= virtio_fs_wake_pending_and_unlock,
 	.release			= virtio_fs_fiq_release,
+	.finish_lock			= virtio_fs_finish_lock,
+	.abort_locks			= virtio_fs_abort_locks,
 };
 
 static inline void virtio_fs_ctx_set_defaults(struct fuse_fs_context *ctx)
@@ -1324,10 +1668,12 @@ static int virtio_fs_fill_super(struct super_block *sb, struct fs_context *fsc)
 	}
 
 	err = -ENOMEM;
-	/* Allocate fuse_dev for hiprio and notification queues */
+	/* The receive-only queue is device-owned, not mount-owned. */
 	for (i = 0; i < fs->nvqs; i++) {
 		struct virtio_fs_vq *fsvq = &fs->vqs[i];
 
+		if (has_notify(fs) && i == VQ_NOTIFY)
+			continue;
 		fsvq->fud = fuse_dev_alloc();
 		if (!fsvq->fud)
 			goto err_free_fuse_devs;
@@ -1351,11 +1697,25 @@ static int virtio_fs_fill_super(struct super_block *sb, struct fs_context *fsc)
 	for (i = 0; i < fs->nvqs; i++) {
 		struct virtio_fs_vq *fsvq = &fs->vqs[i];
 
-		fuse_dev_install(fsvq->fud, fc);
+		if (fsvq->fud)
+			fuse_dev_install(fsvq->fud, fc);
 	}
 
 	/* Previous unmount will stop all queues. Start these again */
+	fs->fc = fc;
 	virtio_fs_start_all_queues(fs);
+	if (has_notify(fs)) {
+		struct virtio_fs_vq *notify = &fs->vqs[VQ_NOTIFY];
+
+		spin_lock(&notify->lock);
+		/* Do not alias a late notification from a previous mount. */
+		fc->iq.reqctr = fs->last_unique;
+		if (notify->connected) {
+			fs->lock_fiq = &fc->iq;
+			fc->notify_locks = true;
+		}
+		spin_unlock(&notify->lock);
+	}
 	fuse_send_init(fm);
 	mutex_unlock(&virtio_fs_mutex);
 	return 0;
@@ -1380,6 +1740,7 @@ static void virtio_fs_conn_destroy(struct fuse_mount *fm)
 		fuse_dax_cancel_work(fc);
 
 	/* Stop forget queue. Soon destroy will be sent */
+	virtio_fs_stop_locks(vfs, &fc->iq);
 	spin_lock(&fsvq->lock);
 	fsvq->connected = false;
 	spin_unlock(&fsvq->lock);
@@ -1394,6 +1755,9 @@ static void virtio_fs_conn_destroy(struct fuse_mount *fm)
 	 */
 	virtio_fs_stop_all_queues(vfs);
 	virtio_fs_drain_all_queues(vfs);
+	mutex_lock(&virtio_fs_mutex);
+	vfs->fc = NULL;
+	mutex_unlock(&virtio_fs_mutex);
 	virtio_fs_free_devs(vfs);
 }
 
@@ -1443,7 +1807,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
 		return -EINVAL;
 	}
 
-	virtqueue_size = virtqueue_get_vring_size(fs->vqs[VQ_REQUEST].vq);
+	virtqueue_size = fs->request_vring_size;
 	if (WARN_ON(virtqueue_size <= FUSE_HEADER_OVERHEAD))
 		goto out_err;
 

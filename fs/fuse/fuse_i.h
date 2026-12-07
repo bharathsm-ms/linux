@@ -17,6 +17,7 @@
 #include <linux/fs.h>
 #include <linux/mount.h>
 #include <linux/wait.h>
+#include <linux/completion.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
 #include <linux/mm.h>
@@ -291,11 +292,21 @@ struct fuse_args {
 	bool is_ext:1;
 	bool is_pinned:1;
 	bool invalidate_vmap:1;
+	bool notify_lock:1;
 	struct fuse_in_arg in_args[3];
 	struct fuse_arg out_args[2];
 	void (*end)(struct fuse_mount *fm, struct fuse_args *args, int error);
 	/* Used for kvec iter backed by vmalloc address */
 	void *vmap_base;
+};
+
+/* Lives on the SETLKW caller's stack until both replies are resolved. */
+struct fuse_lock_args {
+	struct fuse_args args;
+	struct hlist_node entry;
+	struct completion done;
+	u64 unique;
+	int status;
 };
 
 struct fuse_args_pages {
@@ -451,6 +462,11 @@ struct fuse_iqueue_ops {
 	 * Clean up when fuse_iqueue is destroyed
 	 */
 	void (*release)(struct fuse_iqueue *fiq);
+
+	/* In the sending task after the initial SETLKW reply. */
+	void (*finish_lock)(struct fuse_iqueue *fiq, struct fuse_req *req);
+	/* Called with fiq->lock held. */
+	void (*abort_locks)(struct fuse_iqueue *fiq);
 };
 
 /** /dev/fuse input queue operations */
@@ -703,6 +719,9 @@ struct fuse_conn {
 	 * file has group execute permission.
 	 */
 	unsigned handle_killpriv_v2:1;
+
+	/** Transport supports the private deferred POSIX lock protocol */
+	unsigned notify_locks:1;
 
 	/*
 	 * The following bitfields are only for optimization purposes

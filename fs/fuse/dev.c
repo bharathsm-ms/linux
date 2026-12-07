@@ -377,7 +377,8 @@ static void request_wait_answer(struct fuse_req *req)
 		set_bit(FR_INTERRUPTED, &req->flags);
 		/* matches barrier in fuse_dev_do_read() */
 		smp_mb__after_atomic();
-		if (test_bit(FR_SENT, &req->flags))
+		/* A deferred lock sends its interrupt only after the initial ACK. */
+		if (!req->args->notify_lock && test_bit(FR_SENT, &req->flags))
 			queue_interrupt(req);
 	}
 
@@ -426,6 +427,8 @@ static void __fuse_request_send(struct fuse_req *req)
 		request_wait_answer(req);
 		/* Pairs with smp_wmb() in fuse_request_end() */
 		smp_rmb();
+		if (req->args->notify_lock)
+			fiq->ops->finish_lock(fiq, req);
 	}
 }
 
@@ -2199,6 +2202,8 @@ void fuse_abort_conn(struct fuse_conn *fc)
 
 		spin_lock(&fiq->lock);
 		fiq->connected = 0;
+		if (fiq->ops->abort_locks)
+			fiq->ops->abort_locks(fiq);
 		list_for_each_entry(req, &fiq->pending, list)
 			clear_bit(FR_PENDING, &req->flags);
 		list_splice_tail_init(&fiq->pending, &to_end);

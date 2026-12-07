@@ -2584,6 +2584,16 @@ static int convert_fuse_file_lock(struct fuse_conn *fc,
 		fl->fl_start = ffl->start;
 		fl->fl_end = ffl->end;
 
+		/* GETLK describes the conflicting owner, not the querying owner. */
+		if (fc->notify_locks) {
+			if (ffl->pid == U32_MAX) {
+				fl->fl_flags |= FL_OFDLCK;
+				fl->fl_pid = -1;
+				break;
+			}
+			fl->fl_flags &= ~FL_OFDLCK;
+		}
+
 		/*
 		 * Convert pid into init's pid namespace.  The locks API will
 		 * translate it into the caller's pid namespace.
@@ -2617,6 +2627,8 @@ static void fuse_lk_fill(struct fuse_args *args, struct file *file,
 	inarg->lk.pid = pid;
 	if (flock)
 		inarg->lk_flags |= FUSE_LK_FLOCK;
+	else if (fc->notify_locks && (fl->fl_flags & FL_OFDLCK))
+		inarg->lk_flags |= FUSE_LK_OFD;
 	args->opcode = opcode;
 	args->nodeid = get_node_id(inode);
 	args->in_numargs = 1;
@@ -2648,7 +2660,7 @@ static int fuse_setlk(struct file *file, struct file_lock *fl, int flock)
 {
 	struct inode *inode = file_inode(file);
 	struct fuse_mount *fm = get_fuse_mount(inode);
-	FUSE_ARGS(args);
+	struct fuse_lock_args la = {};
 	struct fuse_lk_in inarg;
 	int opcode = (fl->fl_flags & FL_SLEEP) ? FUSE_SETLKW : FUSE_SETLK;
 	struct pid *pid = fl->fl_type != F_UNLCK ? task_tgid(current) : NULL;
@@ -2664,8 +2676,15 @@ static int fuse_setlk(struct file *file, struct file_lock *fl, int flock)
 	if ((fl->fl_flags & FL_CLOSE_POSIX) == FL_CLOSE_POSIX)
 		return 0;
 
-	fuse_lk_fill(&args, file, fl, opcode, pid_nr, flock, &inarg);
-	err = fuse_simple_request(fm, &args);
+	fuse_lk_fill(&la.args, file, fl, opcode, pid_nr, flock, &inarg);
+	if (fm->fc->notify_locks && opcode == FUSE_SETLKW && !flock &&
+	    (fl->fl_flags & FL_POSIX) && !(fl->fl_flags & FL_OFDLCK) &&
+	    fl->fl_type != F_UNLCK) {
+		inarg.lk_flags |= FUSE_LK_NOTIFY;
+		la.args.notify_lock = true;
+		init_completion(&la.done);
+	}
+	err = fuse_simple_request(fm, &la.args);
 
 	/* locking is restartable */
 	if (err == -EINTR)

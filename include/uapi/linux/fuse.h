@@ -475,6 +475,16 @@ struct fuse_file_lock {
  * Lock flags
  */
 #define FUSE_LK_FLOCK		(1 << 0)
+#define FUSE_LK_OFD		(1U << 30) /* experimental virtiofs OFD owner */
+#define FUSE_LK_NOTIFY		(1U << 31) /* experimental virtiofs SETLKW */
+
+/* Private virtiofs notification, not a /dev/fuse notification opcode. */
+#define FUSE_NOTIFY_LOCK_COMPLETE	0x40000001
+struct fuse_notify_lock_complete {
+	uint64_t	unique;
+	int32_t		status;
+	uint32_t	padding;
+};
 
 /**
  * WRITE flags
