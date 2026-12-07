@@ -3864,13 +3864,45 @@ static ssize_t __cifs_writev(
 	struct cifs_aio_ctx *ctx;
 	int rc;
 
-	rc = generic_write_checks(iocb, from);
-	if (rc <= 0)
-		return rc;
-
 	cifs_sb = CIFS_FILE_SB(file);
 	cfile = file->private_data;
 	tcon = tlink_tcon(cfile->tlink);
+
+	if ((iocb->ki_flags & IOCB_APPEND) && iov_iter_count(from) &&
+	    (cifs_sb->mnt_cifs_flags & (CIFS_MOUNT_STRICT_IO | CIFS_MOUNT_DIRECT_IO)) &&
+	    tcon->ses->server->vals->protocol_id &&
+	    !CIFS_CACHE_WRITE(CIFS_I(file_inode(file)))) {
+		struct kiocb check = *iocb;
+		unsigned int xid;
+		u64 eof;
+
+		/* Without a write lease a different client may have appended.
+		 * A query and write are ordered only if the writers serialize.
+		 */
+		if (iocb->ki_flags & IOCB_NOWAIT)
+			return -EAGAIN;
+		if (cfile->invalidHandle) {
+			rc = cifs_reopen_file(cfile, false);
+			if (rc)
+				return rc;
+		}
+		xid = get_xid();
+		rc = smb2_query_server_eof(xid, tcon, cfile, &eof);
+		free_xid(xid);
+		if (rc)
+			return rc;
+		if (eof > MAX_LFS_FILESIZE)
+			return -EFBIG;
+		check.ki_pos = eof;
+		check.ki_flags &= ~IOCB_APPEND;
+		rc = generic_write_checks(&check, from);
+		if (rc > 0)
+			iocb->ki_pos = check.ki_pos;
+	} else {
+		rc = generic_write_checks(iocb, from);
+	}
+	if (rc <= 0)
+		return rc;
 
 	if (!tcon->ses->server->ops->async_writev)
 		return -ENOSYS;

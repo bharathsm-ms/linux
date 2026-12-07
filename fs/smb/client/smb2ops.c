@@ -3254,13 +3254,11 @@ static long smb3_zero_data(struct file *file, struct cifs_tcon *tcon,
 			  0, NULL, NULL);
 }
 
-static long query_server_eof(const unsigned int xid,
-			     struct cifs_tcon *tcon,
-			     struct cifsFileInfo *cfile,
-			     unsigned long long *eof)
+int smb2_query_server_eof(const unsigned int xid, struct cifs_tcon *tcon,
+			  struct cifsFileInfo *cfile, u64 *eof)
 {
 	struct smb2_file_all_info file_inf = {};
-	long rc;
+	int rc;
 
 	rc = SMB2_query_info(xid, tcon, cfile->fid.persistent_fid,
 			     cfile->fid.volatile_fid, &file_inf);
@@ -3314,7 +3312,7 @@ static long smb3_zero_range(struct file *file, struct cifs_tcon *tcon,
 	truncate_pagecache_range(inode, min(offset, i_size), offset + len - 1);
 
 	if (!keep_size && !CIFS_CACHE_READ(cifsi)) {
-		rc = query_server_eof(xid, tcon, cfile, &remote_i_size);
+		rc = smb2_query_server_eof(xid, tcon, cfile, &remote_i_size);
 		if (rc)
 			goto zero_range_exit;
 		i_size = max(i_size, remote_i_size);
