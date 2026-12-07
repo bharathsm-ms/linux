@@ -2484,6 +2484,12 @@ cifs_rename2(struct mnt_idmap *idmap, struct inode *source_dir,
 	if (flags & RENAME_NOREPLACE)
 		goto cifs_rename_exit;
 
+	/* SMB2+ already requested ReplaceIfExists. Do not destroy the
+	 * destination when the server refuses that atomic operation.
+	 */
+	if (rc && tcon->ses->server->vals->protocol_id)
+		goto cifs_rename_exit;
+
 #ifdef CONFIG_CIFS_ALLOW_INSECURE_LEGACY
 	if (rc == -EEXIST && tcon->unix_ext) {
 		/*
