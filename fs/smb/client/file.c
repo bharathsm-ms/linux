@@ -871,7 +871,7 @@ int cifs_open(struct inode *inode, struct file *file)
 	/* Get the cached handle as SMB2 close is deferred */
 	rc = cifs_get_readable_path(tcon, full_path, &cfile);
 	if (rc == 0) {
-		if (file->f_flags == cfile->f_flags) {
+		if (file->f_flags == cfile->f_flags && d_inode(cfile->dentry) == inode) {
 			file->private_data = cfile;
 			spin_lock(&CIFS_I(inode)->deferred_lock);
 			cifs_del_deferred_close(cfile);
@@ -932,6 +932,17 @@ int cifs_open(struct inode *inode, struct file *file)
 				  xid, &data);
 		if (rc) {
 			cifs_del_pending_open(&open);
+			/* A lease key for the old inode can be rejected after a
+			 * remote rename. Retry lookup only on verified replacement.
+			 */
+			if (rc == -EINVAL && server->vals->protocol_id &&
+			    (cifs_sb->mnt_cifs_flags & CIFS_MOUNT_SERVER_INUM) &&
+			    !tcon->posix_extensions &&
+			    cifs_get_disposition(file->f_flags) == FILE_OPEN) {
+				CIFS_I(inode)->time = 0;
+				if (cifs_revalidate_dentry_attr(file_dentry(file)) == -ESTALE)
+					rc = -EOPENSTALE;
+			}
 			goto out;
 		}
 	}

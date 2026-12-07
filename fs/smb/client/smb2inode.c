@@ -934,6 +934,7 @@ int smb2_query_path_info(const unsigned int xid,
 	int num_cmds = 0;
 	int cmds[3];
 	bool islink;
+	bool cached;
 	int rc, rc2;
 
 	data->adjust_tz = false;
@@ -977,11 +978,24 @@ int smb2_query_path_info(const unsigned int xid,
 	in_iov[2] = in_iov[0];
 
 	cifs_get_readable_path(tcon, full_path, &cfile);
+	cached = cfile != NULL;
 	oparms = CIFS_OPARMS(cifs_sb, tcon, full_path, FILE_READ_ATTRIBUTES,
 			     FILE_OPEN, create_options, ACL_NO_MODE);
+query:
 	rc = smb2_compound_op(xid, tcon, cifs_sb, full_path,
 			      &oparms, in_iov, cmds, num_cmds,
 			      cfile, out_iov, out_buftype, NULL);
+	/* A retained handle can describe the unlinked destination of a
+	 * remote rename. Look up the name rather than returning that inode.
+	 */
+	if (!rc && cached && !tcon->posix_extensions &&
+	    (data->fi.DeletePending || !data->fi.NumberOfLinks)) {
+		free_rsp_iov(out_iov, out_buftype, ARRAY_SIZE(out_iov));
+		cifs_free_open_info(data);
+		cached = false;
+		cfile = NULL;
+		goto query;
+	}
 	hdr = out_iov[0].iov_base;
 	/*
 	 * If first iov is unset, then SMB session was dropped or we've got a
