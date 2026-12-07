@@ -1400,7 +1400,7 @@ int cifs_closedir(struct inode *inode, struct file *file)
 }
 
 static struct cifsLockInfo *
-cifs_lock_init(__u64 offset, __u64 length, __u8 type, __u16 flags)
+cifs_lock_init(__u64 offset, __u64 length, __u8 type, struct file_lock *fl)
 {
 	struct cifsLockInfo *lock =
 		kmalloc(sizeof(struct cifsLockInfo), GFP_KERNEL);
@@ -1410,7 +1410,8 @@ cifs_lock_init(__u64 offset, __u64 length, __u8 type, __u16 flags)
 	lock->length = length;
 	lock->type = type;
 	lock->pid = current->tgid;
-	lock->flags = flags;
+	lock->flags = fl->fl_flags;
+	lock->owner = fl->fl_owner;
 	INIT_LIST_HEAD(&lock->blist);
 	init_waitqueue_head(&lock->block_q);
 	return lock;
@@ -1545,7 +1546,7 @@ static int
 cifs_lock_add_if(struct cifsFileInfo *cfile, struct cifsLockInfo *lock,
 		 bool wait)
 {
-	struct cifsLockInfo *conf_lock;
+	struct cifsLockInfo *conf_lock, *li;
 	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
 	bool exist;
 	int rc = 0;
@@ -1554,6 +1555,19 @@ try_again:
 	exist = false;
 	cifs_down_write(&cinode->lock_sem);
 
+	if (tlink_tcon(cfile->tlink)->ses->server->vals->protocol_id &&
+	    (lock->flags & FL_POSIX)) {
+		/* A second SMB lock does not convert the existing range. */
+		list_for_each_entry(li, &cfile->llist->locks, llist) {
+			if (cifs_same_lock_owner(li, lock->flags, lock->owner) &&
+			    li->type != lock->type &&
+			    li->offset < lock->offset + lock->length &&
+			    lock->offset < li->offset + li->length) {
+				up_write(&cinode->lock_sem);
+				return -EOPNOTSUPP;
+			}
+		}
+	}
 	exist = cifs_find_lock_conflict(cfile, lock->offset, lock->length,
 					lock->type, lock->flags, &conf_lock,
 					CIFS_LOCK_OP);
@@ -2167,8 +2181,7 @@ cifs_setlk(struct file *file, struct file_lock *flock, __u32 type,
 	if (lock) {
 		struct cifsLockInfo *lock;
 
-		lock = cifs_lock_init(flock->fl_start, length, type,
-				      flock->fl_flags);
+		lock = cifs_lock_init(flock->fl_start, length, type, flock);
 		if (!lock)
 			return -ENOMEM;
 

@@ -1351,6 +1351,7 @@ struct cifsLockInfo {
 	__u32 pid;
 	__u16 type;
 	__u16 flags;
+	fl_owner_t owner;
 };
 
 /*
@@ -2170,6 +2171,13 @@ static inline bool cifs_is_referral_server(struct cifs_tcon *tcon,
 static inline u64 cifs_flock_len(const struct file_lock *fl)
 {
 	return (u64)fl->fl_end - fl->fl_start + 1;
+}
+
+static inline bool cifs_same_lock_owner(const struct cifsLockInfo *li,
+					unsigned int flags, fl_owner_t owner)
+{
+	return !((li->flags ^ flags) & (FL_OFDLCK | FL_FLOCK)) &&
+		li->owner == owner;
 }
 
 static inline size_t ntlmssp_workstation_name_size(const struct cifs_ses *ses)

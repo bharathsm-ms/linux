@@ -213,7 +213,8 @@ smb2_unlock_range(struct cifsFileInfo *cfile, struct file_lock *flock,
 	struct cifs_tcon *tcon = tlink_tcon(cfile->tlink);
 	struct cifsInodeInfo *cinode = CIFS_I(d_inode(cfile->dentry));
 	struct cifsLockInfo *li, *tmp;
-	__u64 length = 1 + flock->fl_end - flock->fl_start;
+	u64 start = flock->fl_start, end = start + cifs_flock_len(flock);
+	unsigned int flags = flock->fl_flags;
 	struct list_head tmp_llist;
 
 	INIT_LIST_HEAD(&tmp_llist);
@@ -235,19 +236,30 @@ smb2_unlock_range(struct cifsFileInfo *cfile, struct file_lock *flock,
 
 	cur = buf;
 
+	/* The VFS final OFD cleanup is FL_POSIX|FL_CLOSE, owner == file.
+	 * Ordinary descriptor close uses the file table as its owner.
+	 */
+	if ((flags & (FL_CLOSE | FL_POSIX)) == (FL_CLOSE | FL_POSIX) &&
+	    flock->fl_owner == flock->fl_file)
+		flags |= FL_OFDLCK;
+
 	cifs_down_write(&cinode->lock_sem);
+	/* SMB2 unlocks an entire recorded range. Reject partial coverage
+	 * before modifying any locks, including earlier fully covered ones.
+	 */
+	list_for_each_entry(li, &cfile->llist->locks, llist) {
+		if (cifs_same_lock_owner(li, flags, flock->fl_owner) &&
+		    start < li->offset + li->length && li->offset < end &&
+		    (start > li->offset || end < li->offset + li->length)) {
+			rc = -EOPNOTSUPP;
+			goto out;
+		}
+	}
 	list_for_each_entry_safe(li, tmp, &cfile->llist->locks, llist) {
-		if (flock->fl_start > li->offset ||
-		    (flock->fl_start + length) <
-		    (li->offset + li->length))
+		if (start > li->offset || end < li->offset + li->length)
 			continue;
-		if (current->tgid != li->pid)
-			/*
-			 * flock and OFD lock are associated with an open
-			 * file description, not the process.
-			 */
-			if (!(flock->fl_flags & (FL_FLOCK | FL_OFDLCK)))
-				continue;
+		if (!cifs_same_lock_owner(li, flags, flock->fl_owner))
+			continue;
 		if (cinode->can_cache_brlcks) {
 			/*
 			 * We can cache brlock requests - simply remove a lock
@@ -301,8 +313,8 @@ smb2_unlock_range(struct cifsFileInfo *cfile, struct file_lock *flock,
 		} else
 			cifs_free_llist(&tmp_llist);
 	}
+out:
 	up_write(&cinode->lock_sem);
-
 	kfree(buf);
 	return rc;
 }
