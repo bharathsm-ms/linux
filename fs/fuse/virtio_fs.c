@@ -815,9 +815,11 @@ static void virtio_fs_requests_done_work(struct work_struct *work)
 	do {
 		virtqueue_disable_cb(vq);
 		while ((req = virtqueue_get_buf(vq, &len))) {
-			if (req->args->notify_lock) {
+			if (req->args->notify_lock || req->args->append_pos) {
 				unsigned int expected = sizeof(req->out.h);
 
+				if (req->args->append_pos && !req->out.h.error)
+					expected += sizeof(struct fuse_write_out) + sizeof(u64);
 				if (len != expected || req->out.h.len != len ||
 				    req->out.h.unique != req->in.h.unique ||
 				    req->out.h.error > 0)
@@ -1826,6 +1828,7 @@ static int virtio_fs_get_tree(struct fs_context *fsc)
 	fc->auto_submounts = true;
 	fc->sync_fs = true;
 	fc->use_pages_for_kvec_io = true;
+	fc->append_pos = true;
 
 	/* Tell FUSE to split requests that exceed the virtqueue's size */
 	fc->max_pages_limit = min_t(unsigned int, fc->max_pages_limit,

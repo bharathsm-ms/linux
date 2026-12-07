@@ -293,6 +293,7 @@ struct fuse_args {
 	bool is_pinned:1;
 	bool invalidate_vmap:1;
 	bool notify_lock:1;
+	bool append_pos:1;
 	struct fuse_in_arg in_args[3];
 	struct fuse_arg out_args[2];
 	void (*end)(struct fuse_mount *fm, struct fuse_args *args, int error);
@@ -723,6 +724,9 @@ struct fuse_conn {
 	/** Transport supports the private deferred POSIX lock protocol */
 	unsigned notify_locks:1;
 
+	/** Offer, then negotiate, the virtiofs append-position extension */
+	unsigned append_pos:1;
+
 	/*
 	 * The following bitfields are only for optimization purposes
 	 * and hence races in setting them will not cause malfunction
@@ -1070,6 +1074,7 @@ struct fuse_io_args {
 		struct {
 			struct fuse_write_in in;
 			struct fuse_write_out out;
+			u64 append_end;
 			bool page_locked;
 		} write;
 	};

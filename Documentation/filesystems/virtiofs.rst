@@ -116,3 +116,16 @@ removes the device from mount lookup, aborts its FUSE connection and lock
 waiters, resets the transport before releasing outstanding buffers, and
 does not reuse the queues. Recovery requires device replacement and a new
 mount. No locks are reclaimed automatically.
+
+Experimental direct-I/O append position
+---------------------------------------
+
+Virtiofs guests offer the private ``FUSE_VIRTIO_APPEND_POS`` bit (62) in
+FUSE_INIT. When the server echoes it, a direct-I/O append sets
+``FUSE_WRITE_APPEND_POS`` (write_flags bit 31) and expects an additional
+native-endian u64 after ``fuse_write_out``: the end position of that host
+write, not the current file size. The guest uses it for the caller's file
+position. Cached writes and old peers retain the standard reply. A large
+append can return short at the transport limit rather than interleave parts
+of a single successful write with another writer. No notification queue or
+host kernel change is required. This is not an upstream FUSE ABI.

@@ -1249,6 +1249,7 @@ static void process_init_reply(struct fuse_mount *fm, struct fuse_args *args,
 	struct fuse_init_out *arg = &ia->out;
 	bool ok = true;
 
+	fc->append_pos = false;
 	if (error || arg->major != FUSE_KERNEL_VERSION)
 		ok = false;
 	else {
@@ -1261,6 +1262,9 @@ static void process_init_reply(struct fuse_mount *fm, struct fuse_args *args,
 
 			if (flags & FUSE_INIT_EXT)
 				flags |= (u64) arg->flags2 << 32;
+
+			if (flags & ((u64)ia->in.flags2 << 32) & FUSE_VIRTIO_APPEND_POS)
+				fc->append_pos = true;
 
 			ra_pages = arg->max_readahead / PAGE_SIZE;
 			if (flags & FUSE_ASYNC_READ)
@@ -1392,6 +1396,8 @@ void fuse_send_init(struct fuse_mount *fm)
 #endif
 	if (fm->fc->auto_submounts)
 		flags |= FUSE_SUBMOUNTS;
+	if (fm->fc->append_pos)
+		flags |= FUSE_VIRTIO_APPEND_POS;
 
 	ia->in.flags = flags;
 	ia->in.flags2 = flags >> 32;

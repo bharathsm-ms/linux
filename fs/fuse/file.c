@@ -1106,7 +1106,7 @@ static unsigned int fuse_write_flags(struct kiocb *iocb)
 }
 
 static ssize_t fuse_send_write(struct fuse_io_args *ia, loff_t pos,
-			       size_t count, fl_owner_t owner)
+			       size_t count, fl_owner_t owner, loff_t *append_end)
 {
 	struct kiocb *iocb = ia->io->iocb;
 	struct file *file = iocb->ki_filp;
@@ -1125,9 +1125,23 @@ static ssize_t fuse_send_write(struct fuse_io_args *ia, loff_t pos,
 	if (ia->io->async)
 		return fuse_async_req_send(fm, ia, count);
 
+	if (append_end) {
+		inarg->flags |= O_APPEND;
+		inarg->write_flags |= FUSE_WRITE_APPEND_POS;
+		ia->ap.args.append_pos = true;
+		ia->ap.args.out_numargs = 2;
+		ia->ap.args.out_args[1].size = sizeof(ia->write.append_end);
+		ia->ap.args.out_args[1].value = &ia->write.append_end;
+	}
 	err = fuse_simple_request(fm, &ia->ap.args);
 	if (!err && ia->write.out.size > count)
 		err = -EIO;
+	if (!err && append_end) {
+		if (ia->write.append_end < ia->write.out.size ||
+		    ia->write.append_end > MAX_LFS_FILESIZE)
+			return -EIO;
+		*append_end = ia->write.append_end;
+	}
 
 	return err ?: ia->write.out.size;
 }
@@ -1504,6 +1518,8 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
 	struct fuse_io_args *ia;
 	unsigned int max_pages;
 	bool fopen_direct_io = ff->open_flags & FOPEN_DIRECT_IO;
+	bool append_pos = write && !cuse && fopen_direct_io && fc->append_pos &&
+			  !io->async && (io->iocb->ki_flags & IOCB_APPEND);
 
 	max_pages = iov_iter_npages(iter, fc->max_pages);
 	ia = fuse_io_alloc(io, max_pages);
@@ -1538,6 +1554,7 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
 		ssize_t nres;
 		fl_owner_t owner = current->files;
 		size_t nbytes = min(count, nmax);
+		loff_t end = 0;
 
 		err = fuse_get_user_pages(&ia->ap, iter, &nbytes, write,
 					  max_pages, fc->use_pages_for_kvec_io);
@@ -1548,7 +1565,8 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
 			if (!capable(CAP_FSETID))
 				ia->write.in.write_flags |= FUSE_WRITE_KILL_SUIDGID;
 
-			nres = fuse_send_write(ia, pos, nbytes, owner);
+			nres = fuse_send_write(ia, pos, nbytes, owner,
+					       append_pos ? &end : NULL);
 		} else {
 			nres = fuse_send_read(ia, pos, nbytes, owner);
 		}
@@ -1567,11 +1585,14 @@ ssize_t fuse_direct_io(struct fuse_io_priv *io, struct iov_iter *iter,
 
 		count -= nres;
 		res += nres;
-		pos += nres;
+		pos = append_pos ? end : pos + nres;
 		if (nres != nbytes) {
 			iov_iter_revert(iter, nbytes - nres);
 			break;
 		}
+		/* Do not interleave parts of one append with other clients' writes. */
+		if (append_pos)
+			break;
 		if (count) {
 			max_pages = iov_iter_npages(iter, fc->max_pages);
 			ia = fuse_io_alloc(io, max_pages);
@@ -1673,7 +1694,8 @@ static ssize_t fuse_direct_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	res = generic_write_checks(iocb, from);
 	if (res > 0) {
-		if (!is_sync_kiocb(iocb) && iocb->ki_flags & IOCB_DIRECT) {
+		if (!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT) &&
+		    !(ff->fm->fc->append_pos && (iocb->ki_flags & IOCB_APPEND))) {
 			res = fuse_direct_IO(iocb, from);
 		} else {
 			res = fuse_direct_io(&io, from, &iocb->ki_pos,
