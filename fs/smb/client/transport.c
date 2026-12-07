@@ -28,6 +28,7 @@
 #include "cifsproto.h"
 #include "cifs_debug.h"
 #include "smb2proto.h"
+#include "../common/smb2status.h"
 #include "smbdirect.h"
 
 /* Max number of iovectors we can use off the stack when sending requests. */
@@ -430,7 +431,7 @@ struct send_req_vars {
 	struct kvec iov;
 };
 
-static int
+int
 smb_send_rqst(struct TCP_Server_Info *server, int num_rqst,
 	      struct smb_rqst *rqst, int flags)
 {
@@ -1081,6 +1082,8 @@ compound_send_recv(const unsigned int xid, struct cifs_ses *ses,
 {
 	int i, j, optype, rc = 0;
 	int num_processed = 0;
+	bool lock_interrupted = false;
+	struct smb2_hdr lock_hdr;
 	struct mid_q_entry *midQ[MAX_COMPOUND];
 	bool cancelled_mid[MAX_COMPOUND] = {false};
 	struct cifs_credits credits[MAX_COMPOUND] = {
@@ -1172,6 +1175,9 @@ compound_send_recv(const unsigned int xid, struct cifs_ses *ses,
 		else
 			midQ[i]->callback = cifs_compound_last_callback;
 	}
+	/* The transform encrypts the request iov in place. */
+	if (flags & CIFS_WAIT_LOCK)
+		lock_hdr = *(struct smb2_hdr *)rqst[0].rq_iov[0].iov_base;
 	rc = smb_send_rqst(server, num_rqst, rqst, flags);
 
 	for (i = 0; i < num_rqst; i++)
@@ -1222,6 +1228,10 @@ compound_send_recv(const unsigned int xid, struct cifs_ses *ses,
 	spin_unlock(&ses->ses_lock);
 
 	for (i = 0; i < num_rqst; i++) {
+		if (flags & CIFS_WAIT_LOCK) {
+			lock_interrupted = smb2_wait_lock(midQ[i], &lock_hdr, instance, flags);
+			continue;
+		}
 		rc = wait_for_response(server, midQ[i]);
 		if (rc != 0)
 			break;
@@ -1290,6 +1300,9 @@ compound_send_recv(const unsigned int xid, struct cifs_ses *ses,
 
 		rc = server->ops->check_receive(midQ[i], server,
 						     flags & CIFS_LOG_ERROR);
+		if (lock_interrupted && rc &&
+		    ((struct smb2_hdr *)midQ[i]->resp_buf)->Status == STATUS_CANCELLED)
+			rc = -ERESTARTSYS;
 		num_processed = i + 1;
 	}
 

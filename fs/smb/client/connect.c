@@ -1160,8 +1160,19 @@ cifs_handle_standard(struct TCP_Server_Info *server, struct mid_q_entry *mid)
 	}
 
 	if (server->ops->is_status_pending &&
-	    server->ops->is_status_pending(buf, server))
+	    server->ops->is_status_pending(buf, server)) {
+		struct smb2_hdr *hdr = (struct smb2_hdr *)buf;
+
+		if (!rc && mid && mid->command == SMB2_LOCK &&
+		    (hdr->Flags & SMB2_FLAGS_ASYNC_COMMAND)) {
+			spin_lock(&server->mid_lock);
+			mid->lock_async_id = hdr->Id.AsyncId;
+			mid->mid_flags |= MID_LOCK_ASYNC;
+			spin_unlock(&server->mid_lock);
+			wake_up_process(mid->creator);
+		}
 		return -1;
+	}
 
 	if (!mid)
 		return rc;

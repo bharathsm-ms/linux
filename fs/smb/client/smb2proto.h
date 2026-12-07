@@ -30,6 +30,10 @@ extern __le16 *cifs_convert_path_to_utf16(const char *from,
 					  struct cifs_sb_info *cifs_sb);
 
 extern int smb2_verify_signature(struct smb_rqst *, struct TCP_Server_Info *);
+int smb_send_rqst(struct TCP_Server_Info *server, int num_rqst,
+		  struct smb_rqst *rqst, int flags);
+bool smb2_wait_lock(struct mid_q_entry *mid, const struct smb2_hdr *hdr,
+		    unsigned int instance, int flags);
 extern int smb2_check_receive(struct mid_q_entry *mid,
 			      struct TCP_Server_Info *server, bool log_error);
 extern struct mid_q_entry *smb2_setup_request(struct cifs_ses *ses,

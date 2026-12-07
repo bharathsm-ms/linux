@@ -864,6 +864,12 @@ struct smb2_lock_rsp {
 	__le16 Reserved;
 } __packed;
 
+struct smb2_cancel_req {
+	struct smb2_hdr hdr;
+	__le16 StructureSize;
+	__le16 Reserved;
+} __packed;
+
 struct smb2_echo_req {
 	struct smb2_hdr hdr;
 	__le16 StructureSize;	/* Must be 4 */

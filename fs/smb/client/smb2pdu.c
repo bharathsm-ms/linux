@@ -6127,6 +6127,10 @@ replay_again:
 
 	cifs_dbg(FYI, "smb2_lockv num lock %d\n", num_lock);
 
+	if (num_lock == 1 && (buf->Flags == cpu_to_le32(SMB2_LOCKFLAG_SHARED) ||
+			      buf->Flags == cpu_to_le32(SMB2_LOCKFLAG_EXCLUSIVE)))
+		flags |= CIFS_WAIT_LOCK;
+
 	rc = smb2_plain_req_init(SMB2_LOCK, tcon, server,
 				 (void **) &req, &total_len);
 	if (rc)
@@ -6167,6 +6171,9 @@ replay_again:
 		trace_smb3_lock_err(xid, persist_fid, tcon->tid,
 				    tcon->ses->Suid, rc);
 	}
+
+	if ((flags & CIFS_WAIT_LOCK) && signal_pending(current))
+		return rc;
 
 	if (is_replayable_error(rc) &&
 	    smb2_should_replay(tcon, &retries, &cur_sleep))

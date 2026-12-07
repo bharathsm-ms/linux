@@ -715,6 +715,98 @@ smb2_sign_rqst(struct smb_rqst *rqst, struct TCP_Server_Info *server)
 	return rc;
 }
 
+struct smb2_lock_cancel {
+	struct work_struct work;
+	struct mid_q_entry *mid;
+	const struct smb2_hdr *original;
+	unsigned int instance;
+	int flags;
+	bool async;
+};
+
+static void smb2_cancel_lock(struct work_struct *work)
+{
+	struct smb2_lock_cancel *c = container_of(work, struct smb2_lock_cancel, work);
+	struct TCP_Server_Info *server = c->mid->server;
+	struct smb2_cancel_req *req;
+	struct kvec iov;
+	struct smb_rqst rqst = { .rq_iov = &iov, .rq_nvec = 1 };
+	int rc;
+
+	req = (struct smb2_cancel_req *)cifs_small_buf_get();
+	memset(req, 0, sizeof(*req));
+	req->hdr.ProtocolId = SMB2_PROTO_NUMBER;
+	req->hdr.StructureSize = cpu_to_le16(64);
+	req->hdr.Command = SMB2_CANCEL;
+	req->hdr.Status = c->original->Status; /* SMB3 ChannelSequence */
+	req->hdr.MessageId = c->original->MessageId;
+	req->hdr.SessionId = c->original->SessionId;
+	req->hdr.Flags = c->original->Flags & SMB2_FLAGS_SIGNED;
+	req->hdr.Id = c->original->Id;
+	req->StructureSize = cpu_to_le16(4);
+	iov.iov_base = req;
+	iov.iov_len = sizeof(*req);
+
+	cifs_server_lock(server);
+	spin_lock(&server->mid_lock);
+	if (server->reconnect_instance != c->instance ||
+	    c->mid->mid_state != MID_REQUEST_SUBMITTED) {
+		c->async = true; /* only wait for completion */
+		spin_unlock(&server->mid_lock);
+		goto out;
+	}
+	c->async = c->mid->mid_flags & MID_LOCK_ASYNC;
+	if (c->async) {
+		req->hdr.Flags |= SMB2_FLAGS_ASYNC_COMMAND;
+		req->hdr.Id.AsyncId = c->mid->lock_async_id;
+	}
+	spin_unlock(&server->mid_lock);
+
+	/* CANCEL reuses the original MID/channel and consumes no credit. */
+	rc = smb2_sign_rqst(&rqst, server);
+	if (!rc)
+		rc = smb_send_rqst(server, 1, &rqst, c->flags & CIFS_TRANSFORM_REQ);
+	if (rc) {
+		cifs_server_dbg(VFS, "Error %d cancelling lock mid %llu\n", rc, c->mid->mid);
+		cifs_signal_cifsd_for_reconnect(server, false);
+	}
+out:
+	cifs_server_unlock(server);
+	cifs_small_buf_release(req);
+}
+
+static bool smb2_lock_done(const struct mid_q_entry *mid)
+{
+	int state = READ_ONCE(mid->mid_state);
+
+	return state != MID_REQUEST_SUBMITTED && state != MID_RESPONSE_RECEIVED;
+}
+
+bool smb2_wait_lock(struct mid_q_entry *mid, const struct smb2_hdr *hdr,
+		    unsigned int instance, int flags)
+{
+	struct smb2_lock_cancel c = {
+		.mid = mid, .original = hdr,
+		.instance = instance, .flags = flags,
+	};
+	wait_queue_head_t *q = &mid->server->response_q;
+
+	if (!wait_event_freezable(*q, smb2_lock_done(mid)))
+		return false;
+
+	/* A dying caller cannot send reliably on its own socket. */
+	INIT_WORK_ONSTACK(&c.work, smb2_cancel_lock);
+	do {
+		queue_work(system_unbound_wq, &c.work);
+		flush_work(&c.work);
+		/* A synchronous CANCEL can cross the server's interim reply. */
+		wait_event(*q, smb2_lock_done(mid) ||
+			   (!c.async && (READ_ONCE(mid->mid_flags) & MID_LOCK_ASYNC)));
+	} while (!smb2_lock_done(mid));
+	destroy_work_on_stack(&c.work);
+	return true;
+}
+
 int
 smb2_verify_signature(struct smb_rqst *rqst, struct TCP_Server_Info *server)
 {
